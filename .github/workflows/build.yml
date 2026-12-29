@@ -1,0 +1,512 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project
+        run: |
+          J=app/src/main/java/com/ahad/autorenew
+          mkdir -p $J app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AutoRenew"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.ahad.autorenew'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.ahad.autorenew'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 2
+                  versionName '2.0'
+              }
+          }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries>
+              <intent>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+              </intent>
+              <intent>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.HOME"/>
+              </intent>
+            </queries>
+            <application android:label="Auto Renew"
+                android:icon="@android:drawable/ic_popup_sync"
+                android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".RenewService" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter>
+                  <action android:name="android.accessibilityservice.AccessibilityService"/>
+                </intent-filter>
+                <meta-data android:name="android.accessibilityservice"
+                    android:resource="@xml/service"/>
+              </service>
+              <receiver android:name=".AdminReceiver" android:exported="true"
+                  android:permission="android.permission.BIND_DEVICE_ADMIN">
+                <meta-data android:name="android.app.device_admin"
+                    android:resource="@xml/admin"/>
+                <intent-filter>
+                  <action android:name="android.app.action.DEVICE_ADMIN_ENABLED"/>
+                </intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="100"/>
+          EOF
+
+          cat > app/src/main/res/xml/admin.xml <<'EOF'
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-policies/>
+          </device-admin>
+          EOF
+
+          cat > $J/AdminReceiver.java <<'EOF'
+          package com.ahad.autorenew;
+          public class AdminReceiver extends android.app.admin.DeviceAdminReceiver {}
+          EOF
+
+          cat > $J/Lock.java <<'EOF'
+          package com.ahad.autorenew;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.admin.DevicePolicyManager;
+          import android.content.*;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.widget.Toast;
+          import java.text.DateFormat;
+          import java.util.*;
+
+          public class Lock {
+              static SharedPreferences p(Context c) {
+                  return c.getSharedPreferences("p", Context.MODE_PRIVATE);
+              }
+
+              static ComponentName admin(Context c) {
+                  return new ComponentName(c, AdminReceiver.class);
+              }
+
+              static boolean on(Context c) {
+                  return System.currentTimeMillis() < p(c).getLong("lockUntil", 0);
+              }
+
+              static void toast(Context c, String s) {
+                  Toast.makeText(c, s, Toast.LENGTH_LONG).show();
+              }
+
+              static void start(Activity a, long minutes) {
+                  if (on(a)) {
+                      toast(a, "লক চালু আছে, শেষ হবে: " + DateFormat.getDateTimeInstance()
+                          .format(new Date(p(a).getLong("lockUntil", 0))));
+                      return;
+                  }
+                  if (RenewService.instance == null) {
+                      toast(a, "আগে Accessibility চালু করুন");
+                      return;
+                  }
+                  DevicePolicyManager d = a.getSystemService(DevicePolicyManager.class);
+                  if (!d.isAdminActive(admin(a))) {
+                      a.startActivity(new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                          .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin(a)));
+                      toast(a, "Activate করে আবার বাটনটা চাপুন");
+                      return;
+                  }
+                  String t = minutes < 60 ? minutes + " মিনিট" : minutes / 1440 + " দিন";
+                  new AlertDialog.Builder(a)
+                      .setMessage(t + " আনইনস্টল করা যাবে না। চালু করবেন?")
+                      .setPositiveButton("চালু করো", (x, y) -> p(a).edit()
+                          .putLong("lockUntil", System.currentTimeMillis() + minutes * 60000L)
+                          .apply())
+                      .setNegativeButton("না", null)
+                      .show();
+              }
+
+              static void expire(Context c) {
+                  long until = p(c).getLong("lockUntil", 0);
+                  if (until == 0 || System.currentTimeMillis() < until) return;
+                  DevicePolicyManager d = c.getSystemService(DevicePolicyManager.class);
+                  if (d.isAdminActive(admin(c))) d.removeActiveAdmin(admin(c));
+                  p(c).edit().remove("lockUntil").apply();
+              }
+
+              static void guard(AccessibilityService s) {
+                  if (!on(s)) return;
+                  AccessibilityNodeInfo root = s.getRootInActiveWindow();
+                  if (root == null) return;
+                  String pkg = String.valueOf(root.getPackageName()).toLowerCase(Locale.ROOT);
+                  if (!(pkg.contains("settings") || pkg.contains("packageinstaller")
+                          || pkg.contains("permission") || pkg.contains("securecenter"))) return;
+                  StringBuilder b = new StringBuilder();
+                  read(root, b);
+                  String all = b.toString().toLowerCase(Locale.ROOT);
+                  if (!all.contains("auto renew")) return;
+                  String[] danger = {"uninstall", "deactivate", "force stop", "use auto renew",
+                      "auto renew shortcut", "device admin", "আনইনস্টল", "নিষ্ক্রিয়"};
+                  for (String w : danger)
+                      if (all.contains(w)) {
+                          s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
+                          return;
+                      }
+              }
+
+              static void read(AccessibilityNodeInfo n, StringBuilder b) {
+                  if (n == null) return;
+                  if (n.getText() != null) b.append(n.getText()).append('\n');
+                  if (n.getContentDescription() != null) b.append(n.getContentDescription()).append('\n');
+                  for (int i = 0; i < n.getChildCount(); i++) read(n.getChild(i), b);
+              }
+          }
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.ahad.autorenew;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          import java.text.DateFormat;
+          import java.util.Date;
+
+          public class MainActivity extends Activity {
+              TextView info;
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 96, 48, 48);
+                  info = new TextView(this);
+                  info.setTextSize(18);
+                  box.addView(info);
+                  add(box, "১. Accessibility চালু করুন", () ->
+                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  add(box, "এখনই রিনিউ করো", () -> {
+                      if (RenewService.instance == null) toast("আগে Accessibility চালু করুন");
+                      else RenewService.instance.maybeRun(true);
+                  });
+                  add(box, "রিনিউ বন্ধ করো (২৪ ঘণ্টা পর)", () -> {
+                      if (prefs().getLong("stopAt", 0) == 0)
+                          prefs().edit().putLong("stopAt", System.currentTimeMillis() + 86400000L).apply();
+                      show();
+                  });
+                  add(box, "রিনিউ আবার চালু রাখো", () -> {
+                      prefs().edit().remove("stopAt").apply();
+                      show();
+                  });
+                  add(box, "টেস্ট লক (১০ মিনিট)", () -> Lock.start(this, 10));
+                  add(box, "২১ দিনের আনইনস্টল লক", () -> Lock.start(this, 30240));
+                  add(box, "অবস্থা দেখো", this::show);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  setContentView(scroll);
+              }
+
+              void add(LinearLayout box, String text, Runnable r) {
+                  Button x = new Button(this);
+                  x.setText(text);
+                  x.setOnClickListener(v -> r.run());
+                  box.addView(x);
+              }
+
+              SharedPreferences prefs() { return getSharedPreferences("p", MODE_PRIVATE); }
+
+              void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+              String time(long t) {
+                  return t == 0 ? "-" : DateFormat.getDateTimeInstance().format(new Date(t));
+              }
+
+              void show() {
+                  long stop = prefs().getLong("stopAt", 0);
+                  info.setText("Accessibility: " + (RenewService.instance != null ? "চালু" : "বন্ধ")
+                      + "\nশেষ রিনিউ: " + time(prefs().getLong("last", 0))
+                      + "\nঅবস্থা: " + prefs().getString("status", "-")
+                      + "\nআনইনস্টল লক: " + (Lock.on(this) ? time(prefs().getLong("lockUntil", 0)) + " পর্যন্ত" : "বন্ধ")
+                      + (stop == 0 ? "" : "\nরিনিউ বন্ধ হবে: " + time(stop)) + "\n");
+              }
+
+              protected void onResume() { super.onResume(); show(); }
+          }
+          EOF
+
+          cat > $J/RenewService.java <<'EOF'
+          package com.ahad.autorenew;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.app.KeyguardManager;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Path;
+          import android.graphics.Rect;
+          import android.media.AudioManager;
+          import android.os.*;
+          import android.util.DisplayMetrics;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import java.util.*;
+
+          public class RenewService extends AccessibilityService {
+              static RenewService instance;
+              final Handler h = new Handler(Looper.getMainLooper());
+              boolean running;
+              int steps, taps;
+              String prev, target;
+
+              final Runnable tick = new Runnable() {
+                  public void run() {
+                      Lock.expire(RenewService.this);
+                      maybeRun(false);
+                      h.postDelayed(this, 30000);
+                  }
+              };
+              final Runnable step = this::step;
+              final BroadcastReceiver screen = new BroadcastReceiver() {
+                  public void onReceive(Context c, Intent i) {
+                      h.postDelayed(() -> maybeRun(false), 3000);
+                  }
+              };
+
+              protected void onServiceConnected() {
+                  instance = this;
+                  IntentFilter f = new IntentFilter(Intent.ACTION_USER_PRESENT);
+                  f.addAction(Intent.ACTION_SCREEN_ON);
+                  registerReceiver(screen, f);
+                  h.post(tick);
+              }
+
+              public void onAccessibilityEvent(AccessibilityEvent e) { Lock.guard(this); }
+              public void onInterrupt() {}
+
+              public boolean onUnbind(Intent i) {
+                  instance = null;
+                  running = false;
+                  h.removeCallbacksAndMessages(null);
+                  try { unregisterReceiver(screen); } catch (Exception ignored) {}
+                  return false;
+              }
+
+              SharedPreferences prefs() { return getSharedPreferences("p", MODE_PRIVATE); }
+
+              boolean usable() {
+                  return getSystemService(PowerManager.class).isInteractive()
+                      && !getSystemService(KeyguardManager.class).isKeyguardLocked()
+                      && getSystemService(AudioManager.class).getMode() == AudioManager.MODE_NORMAL;
+              }
+
+              void maybeRun(boolean force) {
+                  if (running || !usable()) return;
+                  long now = System.currentTimeMillis();
+                  if (!force) {
+                      long stop = prefs().getLong("stopAt", 0);
+                      if (stop > 0 && now >= stop) return;
+                      if (now - prefs().getLong("last", 0) < 3600000L) return;
+                      if (now < prefs().getLong("retry", 0)) return;
+                  }
+                  target = findTarget();
+                  if (target == null) { status("Blocker Hero পাওয়া যায়নি"); return; }
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  prev = root == null || root.getPackageName() == null
+                      ? null : root.getPackageName().toString();
+                  running = true;
+                  steps = 0;
+                  taps = 0;
+                  open(target);
+                  h.postDelayed(step, 1500);
+              }
+
+              String findTarget() {
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  for (ResolveInfo r : getPackageManager().queryIntentActivities(i, 0)) {
+                      String n = r.loadLabel(getPackageManager()).toString()
+                          .replace(" ", "").toLowerCase(Locale.ROOT);
+                      if (n.contains("blockerhero")) return r.activityInfo.packageName;
+                  }
+                  return null;
+              }
+
+              boolean open(String pkg) {
+                  Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+                  if (i == null) return false;
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  startActivity(i);
+                  return true;
+              }
+
+              void step() {
+                  if (!running) return;
+                  if (!usable()) { finish(false, "স্ক্রিন বন্ধ বা ব্যস্ত"); return; }
+                  if (++steps > 30) { finish(false, "বাটন বা ডায়ালগ পাওয়া যায়নি"); return; }
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null || !target.contentEquals(String.valueOf(root.getPackageName()))) {
+                      if (steps % 5 == 0) open(target);
+                      h.postDelayed(step, 800);
+                      return;
+                  }
+                  List<AccessibilityNodeInfo> all = new ArrayList<>();
+                  collect(root, all);
+                  DisplayMetrics m = getResources().getDisplayMetrics();
+                  int w = m.widthPixels, ht = m.heightPixels;
+
+                  AccessibilityNodeInfo reset = null, row = null, tab = null;
+                  boolean dialog = false;
+                  for (AccessibilityNodeInfo n : all) {
+                      String s = label(n);
+                      if (!n.isVisibleToUser()) continue;
+                      if (s.equals("reset")) reset = n;
+                      else if (s.contains("reset your completed days")) dialog = true;
+                      else if (s.contains("completed days")) row = n;
+                      else if (s.equals("blocking")) tab = n;
+                  }
+
+                  if (dialog) {
+                      if (reset != null) { click(reset); finish(true, "সফল"); return; }
+                  } else if (row == null) {
+                      if (steps == 4 && tab != null) click(tab);
+                      else if (steps > 4) scroll(w, ht, steps < 16);
+                  } else {
+                      Rect r = bounds(row);
+                      if (r.centerY() > ht * 0.82f) scroll(w, ht, true);
+                      else tapRefresh(all, row, r, w);
+                  }
+                  h.postDelayed(step, 1200);
+              }
+
+              void tapRefresh(List<AccessibilityNodeInfo> all, AccessibilityNodeInfo row, Rect r, int w) {
+                  float y = label(row).contains("uninstall")
+                      ? r.bottom - r.height() * 0.25f : r.centerY();
+                  int way = taps++ % 3;
+                  if (way == 0) {
+                      for (AccessibilityNodeInfo n : all) {
+                          Rect b = bounds(n);
+                          if (n.isClickable() && Math.abs(b.centerY() - y) < r.height()
+                                  && b.width() < w * 0.2f && b.centerX() > r.left + r.width() / 2
+                                  && b.centerX() < w * 0.6f) {
+                              n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                              return;
+                          }
+                      }
+                      way = 1;
+                      taps++;
+                  }
+                  tap(way == 1 ? r.right + w * 0.028f : w * 0.375f, y);
+              }
+
+              void collect(AccessibilityNodeInfo n, List<AccessibilityNodeInfo> out) {
+                  if (n == null) return;
+                  out.add(n);
+                  for (int i = 0; i < n.getChildCount(); i++) collect(n.getChild(i), out);
+              }
+
+              String label(AccessibilityNodeInfo n) {
+                  CharSequence c = n.getText() != null ? n.getText() : n.getContentDescription();
+                  return c == null ? "" : c.toString().trim().toLowerCase(Locale.ROOT);
+              }
+
+              Rect bounds(AccessibilityNodeInfo n) {
+                  Rect r = new Rect();
+                  n.getBoundsInScreen(r);
+                  return r;
+              }
+
+              void click(AccessibilityNodeInfo n) {
+                  for (AccessibilityNodeInfo p = n; p != null; p = p.getParent())
+                      if (p.isClickable() && p.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return;
+                  Rect r = bounds(n);
+                  tap(r.centerX(), r.centerY());
+              }
+
+              void tap(float x, float y) { gesture(x, y, x, y, 60); }
+
+              void scroll(int w, int ht, boolean down) {
+                  float a = ht * 0.7f, b = ht * 0.4f;
+                  gesture(w * 0.5f, down ? a : b, w * 0.5f, down ? b : a, 400);
+              }
+
+              void gesture(float x1, float y1, float x2, float y2, int ms) {
+                  Path p = new Path();
+                  p.moveTo(x1, y1);
+                  p.lineTo(x2, y2);
+                  dispatchGesture(new GestureDescription.Builder()
+                      .addStroke(new GestureDescription.StrokeDescription(p, 0, ms))
+                      .build(), null, null);
+              }
+
+              void status(String s) { prefs().edit().putString("status", s).apply(); }
+
+              void finish(boolean ok, String msg) {
+                  running = false;
+                  long now = System.currentTimeMillis();
+                  SharedPreferences.Editor e = prefs().edit().putString("status", msg);
+                  if (ok) e.putLong("last", now);
+                  else e.putLong("retry", now + 300000L);
+                  e.apply();
+                  h.postDelayed(this::goBack, 1500);
+              }
+
+              void goBack() {
+                  if (prev == null) { performGlobalAction(GLOBAL_ACTION_HOME); return; }
+                  if (prev.equals(target)) return;
+                  ResolveInfo home = getPackageManager().resolveActivity(
+                      new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0);
+                  boolean isHome = home != null && prev.equals(home.activityInfo.packageName);
+                  if (isHome || prev.equals("com.android.systemui") || !open(prev))
+                      performGlobalAction(GLOBAL_ACTION_HOME);
+              }
+          }
+          EOF
+
+      - name: Build
+        run: |
+          gradle assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk AutoRenew.apk
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" AutoRenew.apk --repo "${{ github.repository }}" --title "Auto Renew v${{ github.run_number }}" --notes "APK"
